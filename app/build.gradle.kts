@@ -47,7 +47,7 @@ android {
         .plus(patchVersion)
 
     val mVersionName = "$majorUpdateVersion.$minorUpdateVersion.$patchVersion"
-compileSdkVersion = "android-37.2"
+compileSdk { version = release(37) { minorApiLevel = 2 } }
     defaultConfig {
         versionCode = mVersionCode
         versionName = mVersionName
