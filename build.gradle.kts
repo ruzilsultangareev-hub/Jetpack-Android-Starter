@@ -78,3 +78,10 @@ dokka {
         footerMessage.set("Made with ❤\uFE0F by Atick Faisal")
     }
 }
+subprojects {
+    plugins.withId("com.android.library") {
+        extensions.configure<com.android.build.api.dsl.LibraryExtension> {
+            compileSdk { version = release(37) { minorApiLevel = 2 } }
+        }
+    }
+}
