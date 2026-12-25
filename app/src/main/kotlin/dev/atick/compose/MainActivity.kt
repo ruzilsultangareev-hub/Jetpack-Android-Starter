@@ -1,237 +1,544 @@
-/*
- * Copyright 2023 Atick Faisal
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     https://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
 package dev.atick.compose
 
 import android.Manifest
-import android.os.Build
+import android.annotation.SuppressLint
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.drawable.Drawable
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.media.MediaMetadata
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
 import android.os.Bundle
-import androidx.activity.SystemBarStyle
+import android.service.notification.NotificationListenerService
+import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
-import androidx.activity.viewModels
-import androidx.appcompat.app.AppCompatActivity
-import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
-import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
-import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.lifecycleScope
-import androidx.lifecycle.repeatOnLifecycle
-import dagger.hilt.android.AndroidEntryPoint
-import dev.atick.compose.ui.JetpackApp
-import dev.atick.compose.ui.rememberJetpackAppState
-import dev.atick.core.network.utils.NetworkUtils
-import dev.atick.core.preferences.model.DarkThemeConfigPreferences
-import dev.atick.core.preferences.model.UserDataPreferences
-import dev.atick.core.ui.extensions.checkForPermissions
-import dev.atick.core.ui.extensions.isSystemInDarkTheme
-import dev.atick.core.ui.theme.JetpackTheme
-import dev.atick.core.ui.utils.UiState
-import dev.atick.firebase.analytics.utils.CrashReporter
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.onEach
-import kotlinx.coroutines.launch
-import javax.inject.Inject
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.toBitmap
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.util.Calendar
 
-/**
- * For now, extend from AppCompatActivity.
- * Otherwise, setApplicationLocales will do nothing.
- *
- * Extending from AppCompatActivity requires to use an AppCompat theme for the Activity.
- * In the manifest, for the activity, use android:theme="@style/Theme.AppCompat"
- * Otherwise, the application will crash.
- *
- * The alternative is to replace AppCompatDelegate with the Framework APIs.
- * The Frameworks APIs are not backwards compatible, like AppCompatDelegate, and so work for T+.
- * However, with the Framework APIs, you can use Compose themes and extend from ComponentActivity.
- * Framework APIs: https://developer.android.com/about/versions/13/features/app-languages#framework-impl
- * Read more: https://developer.android.com/guide/topics/resources/app-languages#gradle-config
- */
-@AndroidEntryPoint
-class MainActivity : AppCompatActivity() {
+class MediaNotificationListener : NotificationListenerService()
 
-    private val permissions = mutableListOf<String>()
+data class TrackInfo(
+    val title: String = "Нет активного трека",
+    val artist: String = "Включите музыку",
+    val cover: Bitmap? = null,
+    val isPlaying: Boolean = false
+)
 
-    @Inject
-    lateinit var networkUtils: NetworkUtils
+class CarMediaController(private val context: Context) {
+    private val _trackState = MutableStateFlow(TrackInfo())
+    val trackState = _trackState.asStateFlow()
+    private var activeController: MediaController? = null
 
-    @Inject
-    lateinit var crashReporter: CrashReporter
+    fun init() {
+        try {
+            val sessionManager = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+            val componentName = ComponentName(context, MediaNotificationListener::class.java)
+            sessionManager.addOnActiveSessionsChangedListener({ controllers ->
+                attachToController(controllers?.firstOrNull())
+            }, componentName)
+            attachToController(sessionManager.getActiveSessions(componentName).firstOrNull())
+        } catch (_: Exception) {
+        }
+    }
 
-    private val viewModel: MainActivityViewModel by viewModels()
+    private fun attachToController(controller: MediaController?) {
+        activeController = controller ?: return
+        updateTrackInfo(controller)
+        controller.registerCallback(object : MediaController.Callback() {
+            override fun onMetadataChanged(metadata: MediaMetadata?) = updateTrackInfo(controller)
+            override fun onPlaybackStateChanged(state: PlaybackState?) = updateTrackInfo(controller)
+        })
+    }
 
-    @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
+    private fun updateTrackInfo(controller: MediaController) {
+        val meta = controller.metadata
+        val isPlaying = controller.playbackState?.state == PlaybackState.STATE_PLAYING
+        _trackState.value = TrackInfo(
+            title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: "Неизвестный трек",
+            artist = meta?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: "Исполнитель",
+            cover = meta?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART),
+            isPlaying = isPlaying
+        )
+    }
+
+    fun playPause() {
+        if (_trackState.value.isPlaying) activeController?.transportControls?.pause()
+        else activeController?.transportControls?.play()
+    }
+    fun nextTrack() = activeController?.transportControls?.skipToNext()
+    fun prevTrack() = activeController?.transportControls?.skipToPrevious()
+}
+
+data class CruzeThemePalette(
+    val name: String,
+    val background: Color,
+    val cardBackground: Color,
+    val accentPrimary: Color,
+    val accentSecondary: Color,
+    val textPrimary: Color,
+    val textSecondary: Color
+)
+
+object CruzeThemes {
+    val IceBlue = CruzeThemePalette(
+        name = "Cruze Ice Blue",
+        background = Color(0xFF07111A),
+        cardBackground = Color(0xFF0E2030),
+        accentPrimary = Color(0xFF00E5FF),
+        accentSecondary = Color(0xFFE5B80B),
+        textPrimary = Color(0xFFFFFFFF),
+        textSecondary = Color(0xFF7FA6C9)
+    )
+    val CruzeRS = CruzeThemePalette(
+        name = "Cruze RS Sport",
+        background = Color(0xFF0D0D0F),
+        cardBackground = Color(0xFF1A1A1E),
+        accentPrimary = Color(0xFFFF1E27),
+        accentSecondary = Color(0xFFFF9800),
+        textPrimary = Color(0xFFF5F5F5),
+        textSecondary = Color(0xFF9E9E9E)
+    )
+    val Daylight = CruzeThemePalette(
+        name = "Cruze Daylight",
+        background = Color(0xFFE8EEF2),
+        cardBackground = Color(0xFFFFFFFF),
+        accentPrimary = Color(0xFF006680),
+        accentSecondary = Color(0xFFD4A000),
+        textPrimary = Color(0xFF101820),
+        textSecondary = Color(0xFF546E7A)
+    )
+    val allThemes = listOf(IceBlue, CruzeRS, Daylight)
+}
+
+class MainActivity : ComponentActivity() {
+    private var currentSpeedKmh by mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
-        val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
 
-        // We keep this as a mutable state, so that we can track changes inside the composition.
-        // This allows us to react to dark/light mode changes.
-        var themeSettings by mutableStateOf(
-            ThemeSettings(darkTheme = resources.configuration.isSystemInDarkTheme),
-        )
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
 
-        lifecycleScope.launch {
-            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                combine(
-                    isSystemInDarkTheme(),
-                    viewModel.uiState,
-                ) { isSystemDark, uiState ->
-                    ThemeSettings(
-                        darkTheme = shouldUseDarkTheme(isSystemDark, uiState),
-                        disableDynamicTheming = shouldDisableDynamicTheming(uiState),
-                    )
-                }
-                    .onEach { themeSettings = it }
-                    .map { it.darkTheme }
-                    .distinctUntilChanged()
-                    .collect { darkTheme ->
-                        // Turn off the decor fitting system windows, which allows us to handle insets,
-                        // including IME animations, and go edge-to-edge.
-                        // This is the same parameters as the default enableEdgeToEdge call, but we manually
-                        // resolve whether or not to show dark theme using uiState, since it can be different
-                        // than the configuration's dark theme value based on the user preference.
-                        enableEdgeToEdge(
-                            statusBarStyle = SystemBarStyle.auto(
-                                lightScrim = android.graphics.Color.TRANSPARENT,
-                                darkScrim = android.graphics.Color.TRANSPARENT,
-                            ) { darkTheme },
-                            navigationBarStyle = SystemBarStyle.auto(
-                                lightScrim = lightScrim,
-                                darkScrim = darkScrim,
-                            ) { darkTheme },
-                        )
-                    }
-            }
+        val requestPermissionLauncher = registerForActivityResult(
+            ActivityResultContracts.RequestPermission()
+        ) { isGranted ->
+            if (isGranted) startGpsTracking()
         }
 
-        // Keep the splash screen on-screen until the UI state is loaded. This condition is
-        // evaluated each time the app needs to be redrawn so it should be fast to avoid blocking
-        // the UI.
-        splashScreen.setKeepOnScreenCondition { viewModel.uiState.value.loading }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+            == PackageManager.PERMISSION_GRANTED
+        ) {
+            startGpsTracking()
+        } else {
+            requestPermissionLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+
+        val mediaController = CarMediaController(this)
+        mediaController.init()
 
         setContent {
-            val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+            CruzeLauncherApp(speed = currentSpeedKmh, mediaController = mediaController)
+        }
+    }
 
-            val appState = rememberJetpackAppState(
-                isUserLoggedIn = isUserLoggedIn(uiState),
-                userProfilePictureUri = getUserProfilePictureUri(uiState),
-                windowSizeClass = calculateWindowSizeClass(this),
-                networkUtils = networkUtils,
-                crashReporter = crashReporter,
+    @SuppressLint("MissingPermission")
+    private fun startGpsTracking() {
+        try {
+            val locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            locationManager.requestLocationUpdates(
+                LocationManager.GPS_PROVIDER,
+                1000L,
+                1f,
+                object : LocationListener {
+                    override fun onLocationChanged(location: Location) {
+                        currentSpeedKmh = (location.speed * 3.6).toInt()
+                    }
+                }
             )
-            JetpackTheme(
-                darkTheme = themeSettings.darkTheme,
-                disableDynamicTheming = themeSettings.disableDynamicTheming,
+        } catch (_: Exception) {
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun CruzeLauncherApp(speed: Int, mediaController: CarMediaController) {
+    val pagerState = rememberPagerState(pageCount = { 2 })
+    val trackInfo by mediaController.trackState.collectAsState()
+
+    var isAutoTheme by remember { mutableStateOf(true) }
+    var manualThemeIndex by remember { mutableIntStateOf(0) }
+
+    val theme = if (isAutoTheme) {
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        if (hour in 7..19) CruzeThemes.Daylight else CruzeThemes.IceBlue
+    } else {
+        CruzeThemes.allThemes[manualThemeIndex]
+    }
+
+    HorizontalPager(
+        state = pagerState,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(theme.background)
+    ) { page ->
+        when (page) {
+            0 -> DashboardPage(
+                speed = speed,
+                theme = theme,
+                isAutoTheme = isAutoTheme,
+                onToggleTheme = {
+                    if (isAutoTheme) {
+                        isAutoTheme = false
+                        manualThemeIndex = 0
+                    } else if (manualThemeIndex < CruzeThemes.allThemes.lastIndex) {
+                        manualThemeIndex++
+                    } else {
+                        isAutoTheme = true
+                    }
+                },
+                trackInfo = trackInfo,
+                onPlayPause = { mediaController.playPause() },
+                onNext = { mediaController.nextTrack() },
+                onPrev = { mediaController.prevTrack() }
+            )
+            1 -> AppsGridPage(theme = theme)
+        }
+    }
+}
+@Composable
+fun DashboardPage(
+    speed: Int,
+    theme: CruzeThemePalette,
+    isAutoTheme: Boolean,
+    onToggleTheme: () -> Unit,
+    trackInfo: TrackInfo,
+    onPlayPause: () -> Unit,
+    onNext: () -> Unit,
+    onPrev: () -> Unit
+) {
+    val context = LocalContext.current
+
+    Row(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(20.dp),
+        horizontalArrangement = Arrangement.spacedBy(18.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1.1f)
+                .fillMaxHeight()
+                .background(theme.cardBackground, RoundedCornerShape(28.dp))
+                .padding(20.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                JetpackApp(appState)
+                Text("CRUZE COCKPIT", color = theme.textSecondary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    text = if (isAutoTheme) "АВТО-ТЕМА" else theme.name.uppercase(),
+                    color = theme.accentSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clickable { onToggleTheme() }.padding(4.dp)
+                )
+            }
+
+            ModernDigitalSpeedometer(speed = speed, theme = theme, modifier = Modifier.weight(1f))
+
+            Text("Свайп влево — все приложения ➔", color = theme.textSecondary, fontSize = 13.sp)
+        }
+
+        Box(
+            modifier = Modifier
+                .weight(0.95f)
+                .fillMaxHeight()
+                .background(theme.cardBackground, RoundedCornerShape(28.dp))
+        ) {
+            CarMotionVisualizer(speed = speed, theme = theme, modifier = Modifier.fillMaxSize())
+            Column(
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                ChevroletBowtieLogo(modifier = Modifier.size(width = 110.dp, height = 46.dp))
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = if (speed > 2) "В ДВИЖЕНИИ" else "ПАРКОВКА",
+                    color = theme.textSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
             }
         }
 
-        // Configure required permissions
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+        Column(
+            modifier = Modifier
+                .weight(1.25f)
+                .fillMaxHeight(),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(0.55f)
+                    .fillMaxWidth()
+                    .background(theme.cardBackground, RoundedCornerShape(28.dp))
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("НАВИГАЦИЯ", color = theme.textSecondary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Button(
+                        onClick = { launchApp(context, "ru.yandex.yandexnavi") },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFFCC00)),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.weight(1f).height(64.dp)
+                    ) {
+                        Text("Я.Навигатор", color = Color.Black, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Button(
+                        onClick = { launchApp(context, "ru.dublgis.dgismobile") },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4CAF50)),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.weight(1f).height(64.dp)
+                    ) {
+                        Text("2ГИС", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(0.45f)
+                    .fillMaxWidth()
+                    .background(theme.cardBackground, RoundedCornerShape(28.dp))
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column {
+                    Text(trackInfo.title, color = theme.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(trackInfo.artist, color = theme.textSecondary, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    Button(onClick = onPrev, colors = ButtonDefaults.buttonColors(containerColor = theme.background)) {
+                        Text("⏮", color = theme.textPrimary, fontSize = 18.sp)
+                    }
+                    Button(onClick = onPlayPause, colors = ButtonDefaults.buttonColors(containerColor = theme.accentPrimary)) {
+                        Text(if (trackInfo.isPlaying) "⏸" else "▶", color = Color.Black, fontSize = 18.sp)
+                    }
+                    Button(onClick = onNext, colors = ButtonDefaults.buttonColors(containerColor = theme.background)) {
+                        Text("⏭", color = theme.textPrimary, fontSize = 18.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ModernDigitalSpeedometer(speed: Int, theme: CruzeThemePalette, modifier: Modifier = Modifier) {
+    val animatedProgress by animateFloatAsState(
+        targetValue = (speed.toFloat() / 220f).coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 300),
+        label = "speed"
+    )
+    Box(modifier = modifier.aspectRatio(1f), contentAlignment = Alignment.Center) {
+        Canvas(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+            val strokeWidth = 20.dp.toPx()
+            val diameter = size.minDimension - strokeWidth
+            val topLeft = Offset(strokeWidth / 2f, strokeWidth / 2f)
+            val arcSize = Size(diameter, diameter)
+
+            drawArc(
+                color = theme.textSecondary.copy(alpha = 0.2f),
+                startAngle = 140f,
+                sweepAngle = 260f,
+                useCenter = false,
+                topLeft = topLeft,
+                size = arcSize,
+                style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
+            )
+            drawArc(
+                brush = Brush.sweepGradient(listOf(theme.accentPrimary, theme.accentSecondary, theme.accentPrimary)),
+                startAngle = 140f,
+                sweepAngle = 260f * animatedProgress,
+                useCenter = false,
+                topLeft = topLeft,
+                size = arcSize,
+                style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
+            )
+        }
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("$speed", color = theme.textPrimary, fontSize = 80.sp, fontWeight = FontWeight.Black)
+            Text("КМ/Ч", color = theme.accentPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+fun ChevroletBowtieLogo(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val path = Path().apply {
+            moveTo(w * 0.12f, h * 0.35f)
+            lineTo(w * 0.36f, h * 0.35f)
+            lineTo(w * 0.36f, h * 0.18f)
+            lineTo(w * 0.64f, h * 0.18f)
+            lineTo(w * 0.64f, h * 0.35f)
+            lineTo(w * 0.96f, h * 0.35f)
+            lineTo(w * 0.88f, h * 0.65f)
+            lineTo(w * 0.64f, h * 0.65f)
+            lineTo(w * 0.64f, h * 0.82f)
+            lineTo(w * 0.36f, h * 0.82f)
+            lineTo(w * 0.36f, h * 0.65f)
+            lineTo(w * 0.04f, h * 0.65f)
+            close()
+        }
+        drawPath(path = path, color = Color(0xFFE5B80B))
+        drawPath(path = path, color = Color(0xFFE0E0E0), style = Stroke(width = 4f))
+    }
+}
+
+@Composable
+fun CarMotionVisualizer(speed: Int, theme: CruzeThemePalette, modifier: Modifier = Modifier) {
+    val isMoving = speed > 2
+    val infiniteTransition = rememberInfiniteTransition(label = "road")
+    val roadOffset by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(
+                durationMillis = if (isMoving) (1500 / (speed / 15f).coerceAtLeast(1f)).toInt().coerceIn(150, 1200) else 1000,
+                easing = LinearEasing
+            ),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "offset"
+    )
+
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val centerX = w / 2f
+        val carWidth = w * 0.28f
+        val carHeight = h * 0.42f
+        val carTop = h * 0.38f
+
+        drawLine(theme.accentPrimary.copy(alpha = 0.5f), Offset(w * 0.35f, h * 0.15f), Offset(w * 0.10f, h), 4f)
+        drawLine(theme.accentPrimary.copy(alpha = 0.5f), Offset(w * 0.65f, h * 0.15f), Offset(w * 0.90f, h), 4f)
+
+        val dashCount = 5
+        val stepY = (h * 0.85f) / dashCount
+        val currentShift = if (isMoving) roadOffset * stepY else 0f
+        for (i in 0 until dashCount) {
+            val yStart = (h * 0.15f) + (i * stepY) + currentShift
+            if (yStart < h) {
+                drawLine(theme.textPrimary.copy(alpha = 0.4f), Offset(centerX, yStart), Offset(centerX, (yStart + stepY * 0.4f).coerceAtMost(h)), 6f)
+            }
         }
 
-        checkForPermissions(permissions) {
-            // Permissions granted
+        drawRoundRect(theme.background, Offset(centerX - carWidth / 2f, carTop), Size(carWidth, carHeight), CornerRadius(24f, 24f))
+        drawRoundRect(theme.accentPrimary, Offset(centerX - carWidth / 2f, carTop), Size(carWidth, carHeight), CornerRadius(24f, 24f), style = Stroke(width = 4f))
+        drawRoundRect(if (isMoving) Color(0x55FF1744) else Color(0xFFFF1744), Offset(centerX - carWidth * 0.42f, carTop + carHeight - 10f), Size(carWidth * 0.84f, 8f), CornerRadius(4f, 4f))
+    }
+}
+
+data class AppModel(val label: String, val packageName: String, val icon: Drawable)
+
+@Composable
+fun AppsGridPage(theme: CruzeThemePalette) {
+    val context = LocalContext.current
+    val apps = remember {
+        val pm = context.packageManager
+        val intent = Intent(Intent.ACTION_MAIN, null).addCategory(Intent.CATEGORY_LAUNCHER)
+        pm.queryIntentActivities(intent, 0)
+            .filter { it.activityInfo.packageName != context.packageName }
+            .map { AppModel(it.loadLabel(pm).toString(), it.activityInfo.packageName, it.loadIcon(pm)) }
+            .sortedBy { it.label.lowercase() }
+    }
+
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(5),
+        contentPadding = PaddingValues(24.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        modifier = Modifier.fillMaxSize().background(theme.background)
+    ) {
+        items(apps) { app ->
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.clip(RoundedCornerShape(16.dp)).clickable { launchApp(context, app.packageName) }.padding(8.dp)
+            ) {
+                Image(bitmap = app.icon.toBitmap(96, 96).asImageBitmap(), contentDescription = app.label, modifier = Modifier.size(64.dp))
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(app.label, color = theme.textPrimary, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
         }
     }
 }
 
-/**
- * Returns `true` if the dynamic color is disabled, as a function of the [uiState].
- */
-private fun shouldDisableDynamicTheming(
-    uiState: UiState<UserDataPreferences>,
-): Boolean {
-    return if (uiState.loading || uiState.error.peekContent() != null) {
-        false
-    } else {
-        !uiState.data.useDynamicColor
+fun launchApp(context: Context, packageName: String) {
+    val intent = context.packageManager.getLaunchIntentForPackage(packageName)
+    if (intent != null) {
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
     }
 }
-
-/**
- * Returns `true` if dark theme should be used, as a function of the [uiState] and the
- * current system context.
- */
-private fun shouldUseDarkTheme(
-    isSystemInDarkTheme: Boolean,
-    uiState: UiState<UserDataPreferences>,
-): Boolean {
-    return if (uiState.loading || uiState.error.peekContent() != null) {
-        isSystemInDarkTheme
-    } else {
-        when (uiState.data.darkThemeConfigPreferences) {
-            DarkThemeConfigPreferences.FOLLOW_SYSTEM -> isSystemInDarkTheme
-            DarkThemeConfigPreferences.LIGHT -> false
-            DarkThemeConfigPreferences.DARK -> true
-        }
-    }
-}
-
-/**
- * Determines whether a user is logged in based on the provided [UiState].
- *
- * @param uiState The UI state representing the user data.
- * @return `true` if the user is considered logged in; `false` otherwise.
- */
-private fun isUserLoggedIn(uiState: UiState<UserDataPreferences>): Boolean {
-    // User is considered logged in during loading (assuming ongoing session).
-    return uiState.data.id.isNotEmpty() || uiState.loading
-}
-
-/**
- * Returns the user profile picture URI string from the provided [UiState].
- *
- * @param uiState The UI state representing the user data.
- * @return The user profile picture URI string, or `null` if the user is not logged in or an error occurred.
- */
-private fun getUserProfilePictureUri(uiState: UiState<UserDataPreferences>): String? {
-    return if (uiState.loading || uiState.error.peekContent() != null) {
-        null
-    } else {
-        uiState.data.profilePictureUriString
-    }
-}
-
-/**
- * The default light scrim, as defined by androidx and the platform:
- * https://cs.android.com/androidx/platform/frameworks/support/+/androidx-main:activity/activity/src/main/java/androidx/activity/EdgeToEdge.kt;l=35-38;drc=27e7d52e8604a080133e8b842db10c89b4482598
- */
-private val lightScrim = android.graphics.Color.argb(0xe6, 0xFF, 0xFF, 0xFF)
-
-/**
- * The default dark scrim, as defined by androidx and the platform:
- * https://cs.android.com/androidx/platform/frameworks/support/+/androidx-main:activity/activity/src/main/java/androidx/activity/EdgeToEdge.kt;l=40-44;drc=27e7d52e8604a080133e8b842db10c89b4482598
- */
-private val darkScrim = android.graphics.Color.argb(0x80, 0x1b, 0x1b, 0x1b)
-
-/**
- * Class for the system theme settings.
- * This wrapping class allows us to combine all the changes and prevent unnecessary recompositions.
- */
-data class ThemeSettings(
-    val darkTheme: Boolean,
-    val disableDynamicTheming: Boolean = true,
-)
