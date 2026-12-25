@@ -15,6 +15,10 @@ jobs:
       with:
         java-version: '17'
         distribution: 'temurin'
+    - name: Clean old template files
+      run: |
+        find app/src/main/kotlin -type f ! -name "MainActivity.kt" -delete
+        rm -rf app/src/test app/src/androidTest
     - run: chmod +x gradlew
     - run: ./gradlew assembleDebug
     - uses: actions/upload-artifact@v4
