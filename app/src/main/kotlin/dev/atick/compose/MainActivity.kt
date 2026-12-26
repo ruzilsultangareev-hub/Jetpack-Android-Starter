@@ -1,4 +1,249 @@
+package dev.atick.compose
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.graphics.drawable.Drawable
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.media.MediaMetadata
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
+import android.os.BatteryManager
+import android.os.Bundle
+import android.service.notification.NotificationListenerService
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.toBitmap
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+class MediaNotificationListener : NotificationListenerService()
+
+data class TrackInfo(
+    val title: String = "Нет активного трека",
+    val artist: String = "Включите музыку",
+    val isPlaying: Boolean = false
+)
+
+class CarMediaController(private val context: Context) {
+    private val _trackState = MutableStateFlow(TrackInfo())
+    val trackState = _trackState.asStateFlow()
+    private var activeController: MediaController? = null
+
+    fun init() {
+        try {
+            val sessionManager = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+            val componentName = ComponentName(context, MediaNotificationListener::class.java)
+            sessionManager.addOnActiveSessionsChangedListener({ controllers ->
+                attachToController(controllers?.firstOrNull())
+            }, componentName)
+            attachToController(sessionManager.getActiveSessions(componentName).firstOrNull())
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun attachToController(controller: MediaController?) {
+        activeController = controller ?: return
+        updateTrackInfo(controller)
+        controller.registerCallback(object : MediaController.Callback() {
+            override fun onMetadataChanged(metadata: MediaMetadata?) = updateTrackInfo(controller)
+            override fun onPlaybackStateChanged(state: PlaybackState?) = updateTrackInfo(controller)
+        })
+    }
+
+    private fun updateTrackInfo(controller: MediaController) {
+        val meta = controller.metadata
+        val isPlaying = controller.playbackState?.state == PlaybackState.STATE_PLAYING
+        _trackState.value = TrackInfo(
+            title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: "Музыка на паузе",
+            artist = meta?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: "Аудиосистема",
+            isPlaying = isPlaying
+        )
+    }
+
+    fun playPause() {
+        if (_trackState.value.isPlaying) activeController?.transportControls?.pause()
+        else activeController?.transportControls?.play()
+    }
+    fun nextTrack() = activeController?.transportControls?.skipToNext()
+    fun prevTrack() = activeController?.transportControls?.skipToPrevious()
+}
+
+data class CockpitTheme(
+    val name: String,
+    val bgTop: Color,
+    val bgBottom: Color,
+    val accentBlue: Color,
+    val laneGreen: Color,
+    val textMain: Color,
+    val textMuted: Color
+)
+
+object CockpitThemes {
+    val CruzeIce = CockpitTheme(
+        name = "ICE BLUE",
+        bgTop = Color(0xFF060B10),
+        bgBottom = Color(0xFF0A1622),
+        accentBlue = Color(0xFF38BDF8),
+        laneGreen = Color(0xFF22C55E),
+        textMain = Color(0xFFF1F5F9),
+        textMuted = Color(0xFF64748B)
+    )
+    val CruzeRS = CockpitTheme(
+        name = "CRUZE RS",
+        bgTop = Color(0xFF0B0708),
+        bgBottom = Color(0xFF1A0D10),
+        accentBlue = Color(0xFFEF4444),
+        laneGreen = Color(0xFFF59E0B),
+        textMain = Color(0xFFF8FAFC),
+        textMuted = Color(0xFF71717A)
+    )
+    val all = listOf(CruzeIce, CruzeRS)
+}
+
+class MainActivity : ComponentActivity() {
+    private var currentSpeedKmh by mutableIntStateOf(0)
+    private var tripDistanceKm by mutableFloatStateOf(0f)
+    private var lastLocation: Location? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        
+@Composableval controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+
+        val requestPermissionLauncher = registerForActivityResult(
+            ActivityResultContracts.RequestPermission()
+        ) { isGranted ->
+            if (isGranted) startGpsTracking()
+        }
+
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+            == PackageManager.PERMISSION_GRANTED
+        ) {
+            startGpsTracking()
+        } else {
+            requestPermissionLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+
+        val mediaController = CarMediaController(this)
+        mediaController.init()
+
+        setContent {
+            WideCockpitApp(
+                speed = currentSpeedKmh,
+                tripKm = tripDistanceKm,
+                mediaController = mediaController
+            )
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startGpsTracking() {
+        try {
+            val locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            locationManager.requestLocationUpdates(
+                LocationManager.GPS_PROVIDER,
+                1000L,
+                1f,
+                object : LocationListener {
+                    override fun onLocationChanged(location: Location) {
+                        currentSpeedKmh = (location.speed * 3.6).toInt()
+                        lastLocation?.let { prev ->
+                            val distMeters = prev.distanceTo(location)
+                            if (distMeters in 1f..200f) {
+                                tripDistanceKm += distMeters / 1000f
+                            }
+                        }
+                        lastLocation = location
+                    }
+                }
+            )
+        } catch (_: Exception) {
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
+fun WideCockpitApp(speed: Int, tripKm: Float, mediaController: CarMediaController) {
+    val pagerState = rememberPagerState(pageCount = { 2 })
+    val trackInfo by mediaController.trackState.collectAsState()
+    var themeIndex by remember { mutableIntStateOf(0) }
+    val theme = CockpitThemes.all[themeIndex]
+
+    HorizontalPager(
+        state = pagerState,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(theme.bgTop, theme.bgBottom)))
+    ) { page ->
+        when (page) {
+            0 -> WideCockpitScreen(
+                speed = speed,
+                tripKm = tripKm,
+                theme = theme,
+                onSwitchTheme = { themeIndex = (themeIndex + 1) % CockpitThemes.all.size },
+                trackInfo = trackInfo,
+                onPlayPause = { mediaController.playPause() },
+                onNext = { mediaController.nextTrack() },
+                onPrev = { mediaController.prevTrack() }
+            )
+            1 -> AppsGridPage(theme = theme)
+        }
+    }
+}
 fun WideCockpitScreen(
     speed: Int,
     tripKm: Float,
