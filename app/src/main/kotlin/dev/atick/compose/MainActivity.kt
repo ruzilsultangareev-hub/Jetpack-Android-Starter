@@ -27,6 +27,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -35,6 +36,8 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -62,9 +65,13 @@ import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
 class MediaNotificationListener : NotificationListenerService()
 
 data class TrackInfo(
@@ -121,45 +128,52 @@ data class CockpitTheme(
     val name: String,
     val bgTop: Color,
     val bgBottom: Color,
-    val accentBlue: Color,
-    val laneGreen: Color,
+    val primary: Color,
+    val secondary: Color,
     val textMain: Color,
     val textMuted: Color
 )
 
 object CockpitThemes {
-    val CruzeIce = CockpitTheme(
+    val IceBlue = CockpitTheme(
         name = "ICE BLUE",
-        bgTop = Color(0xFF060B10),
-        bgBottom = Color(0xFF0A1622),
-        accentBlue = Color(0xFF38BDF8),
-        laneGreen = Color(0xFF22C55E),
-        textMain = Color(0xFFF1F5F9),
+        bgTop = Color(0xFF04080D),
+        bgBottom = Color(0xFF0B1929),
+        primary = Color(0xFF00E5FF),
+        secondary = Color(0xFF22C55E),
+        textMain = Color(0xFFF8FAFC),
         textMuted = Color(0xFF64748B)
     )
-    val CruzeRS = CockpitTheme(
+    val SportRed = CockpitTheme(
         name = "CRUZE RS",
-        bgTop = Color(0xFF0B0708),
-        bgBottom = Color(0xFF1A0D10),
-        accentBlue = Color(0xFFEF4444),
-        laneGreen = Color(0xFFF59E0B),
+        bgTop = Color(0xFF0C0607),
+        bgBottom = Color(0xFF210B0E),
+        primary = Color(0xFFFF2A38),
+        secondary = Color(0xFFFF9800),
         textMain = Color(0xFFF8FAFC),
         textMuted = Color(0xFF71717A)
     )
-    val all = listOf(CruzeIce, CruzeRS)
+    val all = listOf(IceBlue, SportRed)
+}
+
+enum class DashboardStyle(val title: String) {
+    ANGLES("ВИД 1: СПОРТ"),
+    DUAL_ARCS("ВИД 2: КОЛЬЦА")
 }
 
 class MainActivity : ComponentActivity() {
     private var currentSpeedKmh by mutableIntStateOf(0)
+    private var maxSpeedKmh by mutableIntStateOf(0)
     private var tripDistanceKm by mutableFloatStateOf(0f)
+    private var tripStartTimeMs by mutableLongStateOf(System.currentTimeMillis())
+    private var currentWeatherText by mutableStateOf("--°C")
     private var lastLocation: Location? = null
+    private var lastWeatherFetchTime = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        
-val controller = WindowInsetsControllerCompat(window, window.decorView)
+       WindowCompat.setDecorFitsSystemWindows(window, false)
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
         controller.hide(WindowInsetsCompat.Type.systemBars())
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
 
@@ -181,9 +195,17 @@ val controller = WindowInsetsControllerCompat(window, window.decorView)
         mediaController.init()
 
         setContent {
-            WideCockpitApp(
+            CruzeCwgStyleLauncher(
                 speed = currentSpeedKmh,
+                maxSpeed = maxSpeedKmh,
                 tripKm = tripDistanceKm,
+                tripStartMs = tripStartTimeMs,
+                weatherText = currentWeatherText,
+                onResetTrip = {
+                    tripDistanceKm = 0f
+                    maxSpeedKmh = 0
+                    tripStartTimeMs = System.currentTimeMillis()
+                },
                 mediaController = mediaController
             )
         }
@@ -193,13 +215,22 @@ val controller = WindowInsetsControllerCompat(window, window.decorView)
     private fun startGpsTracking() {
         try {
             val locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            val lastKnown = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+                ?: locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+            if (lastKnown != null) {
+                fetchWeatherAsync(lastKnown.latitude, lastKnown.longitude)
+            }
+
             locationManager.requestLocationUpdates(
                 LocationManager.GPS_PROVIDER,
                 1000L,
                 1f,
                 object : LocationListener {
                     override fun onLocationChanged(location: Location) {
-                        currentSpeedKmh = (location.speed * 3.6).toInt()
+                        val spd = (location.speed * 3.6).toInt()
+                        currentSpeedKmh = spd
+                        if (spd > maxSpeedKmh) maxSpeedKmh = spd
+
                         lastLocation?.let { prev ->
                             val distMeters = prev.distanceTo(location)
                             if (distMeters in 1f..200f) {
@@ -207,21 +238,53 @@ val controller = WindowInsetsControllerCompat(window, window.decorView)
                             }
                         }
                         lastLocation = location
+
+                        val now = System.currentTimeMillis()
+                        if (now - lastWeatherFetchTime > 15 * 60 * 1000L) {
+                            lastWeatherFetchTime = now
+                            fetchWeatherAsync(location.latitude, location.longitude)
+                        }
                     }
                 }
             )
         } catch (_: Exception) {
         }
     }
+    private fun fetchWeatherAsync(lat: Double, lon: Double) {
+        Thread {
+            try {
+                val baseUrl = "https://open-meteo.com"
+                val query = "/v1/forecast?latitude=$lat&longitude=$lon&current_weather=true"
+                val jsonStr = URL(baseUrl + query).readText()
+                val temp = JSONObject(jsonStr).getJSONObject("current_weather").getDouble("temperature")
+                val sign = if (temp > 0) "+" else ""
+                currentWeatherText = String.format(Locale.US, "%s%.0f°C", sign, temp)
+            } catch (_: Exception) {
+            }
+        }.start()
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun WideCockpitApp(speed: Int, tripKm: Float, mediaController: CarMediaController) {
+fun CruzeCwgStyleLauncher(
+    speed: Int,
+    maxSpeed: Int,
+    tripKm: Float,
+    tripStartMs: Long,
+    weatherText: String,
+    onResetTrip: () -> Unit,
+    mediaController: CarMediaController
+) {
     val pagerState = rememberPagerState(pageCount = { 2 })
+    val scope = rememberCoroutineScope()
     val trackInfo by mediaController.trackState.collectAsState()
+
     var themeIndex by remember { mutableIntStateOf(0) }
+    var styleIndex by remember { mutableIntStateOf(0) }
+
     val theme = CockpitThemes.all[themeIndex]
+    val style = DashboardStyle.entries[styleIndex]
 
     HorizontalPager(
         state = pagerState,
@@ -230,485 +293,457 @@ fun WideCockpitApp(speed: Int, tripKm: Float, mediaController: CarMediaControlle
             .background(Brush.verticalGradient(listOf(theme.bgTop, theme.bgBottom)))
     ) { page ->
         when (page) {
-            0 -> WideCockpitScreen(
+            0 -> CwgCockpitScreen(
                 speed = speed,
+                maxSpeed = maxSpeed,
                 tripKm = tripKm,
+                tripStartMs = tripStartMs,
+                weatherText = weatherText,
                 theme = theme,
+                style = style,
+                onSwitchStyle = { styleIndex = (styleIndex + 1) % DashboardStyle.entries.size },
                 onSwitchTheme = { themeIndex = (themeIndex + 1) % CockpitThemes.all.size },
+                onResetTrip = onResetTrip,
+                onOpenMenu = { scope.launch { pagerState.animateScrollToPage(1) } },
                 trackInfo = trackInfo,
                 onPlayPause = { mediaController.playPause() },
                 onNext = { mediaController.nextTrack() },
                 onPrev = { mediaController.prevTrack() }
             )
-            1 -> AppsGridPage(theme = theme)
+            1 -> DecoratedAppsMenu(
+                theme = theme,
+                onBackToCockpit = { scope.launch { pagerState.animateScrollToPage(0) } }
+            )
         }
     }
 }
 @Composable
-fun WideCockpitScreen(
+fun CwgCockpitScreen(
     speed: Int,
+    maxSpeed: Int,
     tripKm: Float,
+    tripStartMs: Long,
+    weatherText: String,
     theme: CockpitTheme,
+    style: DashboardStyle,
+    onSwitchStyle: () -> Unit,
     onSwitchTheme: () -> Unit,
+    onResetTrip: () -> Unit,
+    onOpenMenu: () -> Unit,
     trackInfo: TrackInfo,
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
     onPrev: () -> Unit
 ) {
     val context = LocalContext.current
-
     var timeText by remember { mutableStateOf("12:00") }
-    LaunchedEffect(Unit) {
-        val sdf = SimpleDateFormat("HH:mm", Locale.getDefault())
+    var dateText by remember { mutableStateOf("СБ, 26 ДЕК") }
+    var elapsedMinutes by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(tripStartMs) {
+        val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+        val dateFmt = SimpleDateFormat("EEE, d MMM", Locale("ru"))
         while (true) {
-            timeText = sdf.format(Date())
+            val now = Date()
+            timeText = timeFmt.format(now)
+            dateText = dateFmt.format(now).uppercase()
+            elapsedMinutes = ((System.currentTimeMillis() - tripStartMs) / 60000L).toInt()
             delay(5000L)
         }
     }
 
-    var batteryPct by remember { mutableIntStateOf(85) }
+    var batteryPct by remember { mutableIntStateOf(80) }
     DisposableEffect(context) {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(c: Context?, intent: Intent?) {
-                val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-                val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
-                if (level >= 0 && scale > 0) {
-                    batteryPct = (level * 100) / scale
-                   }
+                val lvl = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+                val sc = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+                if (lvl >= 0 && sc > 0) batteryPct = (lvl * 100) / sc
             }
         }
         context.registerReceiver(receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         onDispose { context.unregisterReceiver(receiver) }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 28.dp, vertical = 18.dp),
-        verticalArrangement = Arrangement.SpaceBetween
-    ) {
-        Box(
+    val avgSpeed = if (elapsedMinutes > 0) ((tripKm / (elapsedMinutes / 60f))).toInt() else 0
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(theme.primary.copy(alpha = 0.14f), Color.Transparent),
+                    center = Offset(size.width / 2f, size.height / 2f),
+                    radius = size.width * 0.45f
+                ),
+                radius = size.width * 0.45f,
+                center = Offset(size.width / 2f, size.height / 2f)
+            )
+        }
+
+        Row(
             modifier = Modifier
+                .align(Alignment.TopCenter)
                 .fillMaxWidth()
-                .height(2.dp)
-                .background(
-                    Brush.horizontalGradient(
-                        listOf(Color.Transparent, theme.accentBlue.copy(alpha = 0.7f), Color.Transparent)
-                    )
-                )
-        )
-
-        Row( 
-          modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .padding(vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+                .padding(horizontal = 28.dp, vertical = 14.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            // 1. ЛЕВАЯ СЕКЦИЯ: Крупная скорость + изогнутая шкала справа от цифр
-            Row(
-                modifier = Modifier.weight(1.1f),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = "$speed",
-                        color = theme.textMain,
-                        fontSize = 112.sp,
-                        fontWeight = FontWeight.Light,
-                        letterSpacing = (-3).sp
-                    )
-                    Text(
-                        text = "km/h",
-                        color = theme.textMuted,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Normal
-                    )
-                }
-                Spacer(modifier = Modifier.width(12.dp))
-                CurvedSpeedScale(
-                    speed = speed,
-                    theme = theme,
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Box(
                     modifier = Modifier
-                        .width(90.dp)
-                        .height(210.dp)  
-                        )
-            }
-
-            // 2. ЦЕНТРАЛЬНАЯ СЕКЦИЯ: Автомобиль вид сзади в полосе движения
-            Box(
-                modifier = Modifier
-                    .weight(1.2f)
-                    .fillMaxHeight(),
-                contentAlignment = Alignment.Center
-            ) {
-                LaneAssistCarView(
-                    speed = speed,
-                    theme = theme,
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
-
-            // 3. ПРАВАЯ СЕКЦИЯ: Навигация и Аудиосистема (без панели D)
-            Column(
-                modifier = Modifier
-                    .weight(1.1f)
-                    .fillMaxHeight()
-                    .padding(start = 12.dp),
-                verticalArrangement = Arrangement.SpaceEvenly
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { launchApp(context, "ru.yandex.yandexnavi") }
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xDD0B121A))
+                        .border(1.5.dp, theme.primary.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                        .clickable { onSwitchStyle() }
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
                 ) {
-                    NavigationTurnArrow(
-                        color = theme.accentBlue,
-                        modifier = Modifier.size(52.dp)
-                    )
-                    Spacer(modifier = Modifier.width(16.dp))
-                    Column {
-                        Text(
-                            text = "НАВИГАЦИЯ",
-                            color = theme.textMain,
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.Normal
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Text(
-                                text = "Я.Навигатор",
-                                color = theme.accentBlue,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.clickable { launchApp(context, "ru.yandex.yandexnavi") }
+                    Text(style.title, color = theme.primary, fontSize = 15.sp, fontWeight = FontWeight.ExtraBold)
+                }
+
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xDD0B121A))
+                        .border(1.5.dp, theme.secondary.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                        .clickable { onSwitchTheme() }
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    Text("CHEVROLET • ${theme.name}", color = theme.textMain, fontSize = 15.sp, fontWeight = FontWeight.ExtraBold)
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("ПОГОДА: $weatherText", color = theme.primary, fontSize = 17.sp, fontWeight = FontWeight.ExtraBold)
+                Text("АКБ: $batteryPct%", color = theme.secondary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+
+        when (style) {
+            DashboardStyle.ANGLES -> {
+                Box(modifier = Modifier.fillMaxSize().padding(top = 60.dp, bottom = 92.dp, start = 24.dp, end = 24.dp)) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val w = size.width
+                        val h = size.height
+                        val leftAngle = Path().apply {
+                            moveTo(w * 0.30f, h * 0.08f)
+                            lineTo(w * 0.19f, h * 0.48f)
+                            lineTo(w * 0.30f, h * 0.92f)
+                        }
+                        drawPath(leftAngle, color = theme.primary, style = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round))
+
+                        val rightAngle = Path().apply {
+                            moveTo(w * 0.70f, h * 0.08f)
+                            lineTo(w * 0.81f, h * 0.48f)
+                            lineTo(w * 0.70f, h * 0.92f)
+                        }
+                        drawPath(rightAngle, color = theme.secondary, style = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round))
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1.1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text("$speed", color = theme.textMain, fontSize = 122.sp, fontWeight = FontWeight.Black, letterSpacing = (-3).sp)
+                            Text("KM/H", color = theme.primary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0x990A131E))
+                                    .clickable { onResetTrip() }
+                                    .padding(horizontal = 14.dp, vertical = 6.dp)
+                            ) {
+                                Text(String.format(Locale.US, "TRIP %.1f км", tripKm), color = theme.textMain, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                Text("MAX $maxSpeed", color = theme.secondary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                Text("AVG $avgSpeed", color = theme.textMuted, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+
+                        Column(
+                            modifier = Modifier.weight(0.9f),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            ChevroletEmblemCanvas(modifier = Modifier.size(width = 160.dp, height = 64.dp))
+                            Spacer(modifier = Modifier.height(14.dp))
+                            Text(timeText, color = theme.textMain, fontSize = 52.sp, fontWeight = FontWeight.Bold)
+                            Text(dateText, color = theme.textMuted, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        }
+
+                        Column(
+                            modifier = Modifier.weight(1.1f).padding(end = 16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            Text(trackInfo.title, color = theme.textMain, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(trackInfo.artist, color = theme.textMuted, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            AudioEqualizerCanvas(
+                                isPlaying = trackInfo.isPlaying,
+                                color = theme.primary,
+                                modifier = Modifier.width(180.dp).height(34.dp)
                             )
-                            Text("•", color = theme.textMuted, fontSize = 15.sp)
-                            Text(
-                                text = "2ГИС",
-                                color = theme.laneGreen,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.clickable { launchApp(context, "ru.dublgis.dgismobile") }
-                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(32.dp)) {
+                                Text("⏮", color = theme.textMain, fontSize = 30.sp, modifier = Modifier.clickable { onPrev() })
+                                Text(if (trackInfo.isPlaying) "⏸" else "▶", color = theme.primary, fontSize = 30.sp, modifier = Modifier.clickable { onPlayPause() })
+                                Text("⏭", color = theme.textMain, fontSize = 30.sp, modifier = Modifier.clickable { onNext() })
+                            }
                         }
                     }
                 }
+            }
 
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = trackInfo.title,
-                        color = theme.textMain,
-                        fontSize = 18.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = trackInfo.artist,
-                        color = theme.textMuted,
-                        fontSize = 14.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-                        Text("⏮", color = theme.textMain, fontSize = 22.sp, modifier = Modifier.clickable { onPrev() })
-                        Text(
-                            text = if (trackInfo.isPlaying) "⏸" else "▶",
-                            color = theme.accentBlue,
-                            fontSize = 22.sp,
-                            modifier = Modifier.clickable { onPlayPause() }
+            DashboardStyle.DUAL_ARCS -> {
+                val animProgress by animateFloatAsState((speed / 220f).coerceIn(0f, 1f), tween(250), label = "arc")
+                Row(
+                    modifier = Modifier.fillMaxSize().padding(top = 60.dp, bottom = 92.dp, start = 28.dp, end = 28.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(modifier = Modifier.weight(1.15f).aspectRatio(1f), contentAlignment = Alignment.Center) {
+                        DetailedGaugeCanvas(
+                            progress = animProgress,
+                            startAngle = 115f,
+                            sweepAngle = 230f,
+                            tickCount = 22,
+                            activeColor = theme.primary,
+                            mutedColor = theme.textMuted,
+                            modifier = Modifier.fillMaxSize().padding(8.dp)
+                        )
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text("$speed", color = theme.textMain, fontSize = 100.sp, fontWeight = FontWeight.Black, letterSpacing = (-2).sp)
+                            Text("KM/H", color = theme.secondary, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = String.format(Locale.US, "TRIP %.1f • MAX %d", tripKm, maxSpeed),
+                                color = theme.textMuted,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.clickable { onResetTrip() }
                             )
-                        Text("⏭", color = theme.textMain, fontSize = 22.sp, modifier = Modifier.clickable { onNext() })
+                        }
                     }
-                }
-            }
-        }
 
-        // НИЖНЯЯ ПОЛОСА СТАТУСА
-        Column(modifier = Modifier.fillMaxWidth()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(1.5.dp)
-                    .background(
-                        Brush.horizontalGradient(
-                            listOf(Color.Transparent, theme.accentBlue.copy(alpha = 0.6f), Color.Transparent)
-                        )
-                    )
-            )
-            Spacer(modifier = Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("⛽", fontSize = 16.sp)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = String.format(Locale.US, "%.1f km", tripKm),
-                        color = theme.textMain,
-                        fontSize = 18.sp
-                    )
-                }
-
-                Text(
-                    text = "CHEVROLET • ${theme.name}",
-                    color = theme.accentBlue,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.clickable { onSwitchTheme() }
-                )
-
-                Text(
-                    text = timeText,
-                    color = theme.textMain,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Medium
-                )
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("$batteryPct%", color = theme.textMain, fontSize = 18.sp)
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Box(
-                        modifier = Modifier
-                            .width(90.dp)
-                            .height(8.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(theme.textMuted.copy(alpha = 0.3f))
+                    Column(
+                        modifier = Modifier.weight(0.75f),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .fillMaxWidth((batteryPct / 100f).coerceIn(0.05f, 1f))
-                                .background(theme.accentBlue)
+                        ChevroletEmblemCanvas(modifier = Modifier.size(width = 140.dp, height = 56.dp))
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Text(timeText, color = theme.textMain, fontSize = 44.sp, fontWeight = FontWeight.Bold)
+                        Text(dateText, color = theme.textMuted, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    }
+
+                    Box(modifier = Modifier.weight(1.15f).aspectRatio(1f), contentAlignment = Alignment.Center) {
+                        DetailedGaugeCanvas(
+                            progress = if (trackInfo.isPlaying) 0.75f else 0.25f,
+                            startAngle = -165f,
+                            sweepAngle = 230f,
+                            tickCount = 22,
+                            activeColor = theme.secondary,
+                            mutedColor = theme.textMuted,
+                            modifier = Modifier.fillMaxSize().padding(8.dp)
                         )
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.padding(horizontal = 28.dp)
+                        ) {
+                            Text(trackInfo.title, color = theme.textMain, fontSize = 19.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Spacer(modifier = Modifier.height(10.dp))
+                            AudioEqualizerCanvas(
+                                isPlaying = trackInfo.isPlaying,
+                                color = theme.secondary,
+                                modifier = Modifier.width(150.dp).height(28.dp)
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(26.dp)) {
+                                Text("⏮", color = theme.textMain, fontSize = 28.sp, modifier = Modifier.clickable { onPrev() })
+                                Text(if (trackInfo.isPlaying) "⏸" else "▶", color = theme.primary, fontSize = 28.sp, modifier = Modifier.clickable { onPlayPause() })
+                                Text("⏭", color = theme.textMain, fontSize = 28.sp, modifier = Modifier.clickable { onNext() })
+                            }
+                        }
                     }
                 }
             }
         }
-    }
-}
 
-@Composable
-fun CurvedSpeedScale(speed: Int, theme: CockpitTheme, modifier: Modifier = Modifier) {
-    val animatedSpeed by animateFloatAsState(
-        targetValue = speed.toFloat().coerceIn(0f, 180f),
-        animationSpec = tween(300),
-        label = "scale"
-    )
-
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val arcRect = Size(w * 1.4f, h * 0.9f)
-        val topLeft = Offset(-w * 0.95f, h * 0.05f)
-
-        drawArc(
-            color = theme.textMuted.copy(alpha = 0.35f),
-            startAngle = -55f,
-            sweepAngle = 110f,
-            useCenter = false,
-            topLeft = topLeft,
-            size = arcRect,
-            style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
-        )
-
-        val progressAngle = (animatedSpeed / 180f) * 110f
-        drawArc(
-            color = theme.accentBlue,
-            startAngle = 55f - progressAngle,
-            sweepAngle = progressAngle,
-            useCenter = false,
-            topLeft = topLeft,
-            size = arcRect,
-            style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round)
-        )
-
-        for (i in 0..5) {
-            val fraction = i / 5f
-            val angleRad = Math.toRadians((55.0 - fraction * 110.0))
-            val radiusX = arcRect.width / 2f
-            val radiusY = arcRect.height / 2f
-            val centerX = topLeft.x + radiusX
-            val centerY = topLeft.y + radiusY
-
-            val startX = centerX + (radiusX - 4f) * kotlin.math.cos(angleRad).toFloat()
-            val startY = centerY + (radiusY - 4f) * kotlin.math.sin(angleRad).toFloat()
-            val endX = centerX + (radiusX + 10f) * kotlin.math.cos(angleRad).toFloat()
-            val endY = centerY + (radiusY + 10f) * kotlin.math.sin(angleRad).toFloat()
-
-            drawLine(
-                color = if (animatedSpeed >= i * 36) theme.accentBlue else theme.textMuted,
-                start = Offset(startX, startY),
-                end = Offset(endX, endY),
-                strokeWidth = 2.dp.toPx()
-            )
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .background(Color(0xEB060B10))
+                .border(1.dp, theme.primary.copy(alpha = 0.25f))
+                .padding(horizontal = 24.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            CwgDockTile("🧭 Я.НАВИГАТОР", Color(0xFFFFCC00), Color.Black, Modifier.weight(1f)) {
+                launchApp(context, "ru.yandex.yandexnavi")
+            }
+            CwgDockTile("🗺️ 2ГИС", Color(0xFF22C55E), Color.White, Modifier.weight(1f)) {
+                launchApp(context, "ru.dublgis.dgismobile")
+            }
+            CwgDockTile("🎵 МУЗЫКА", Color(0xFF132234), theme.textMain, Modifier.weight(1f)) {
+                launchApp(context, "ru.yandex.music")
+            }
+            CwgDockTile("⚙️ НАСТРОЙКИ", Color(0xFF132234), theme.textMain, Modifier.weight(1f)) {
+                context.startActivity(Intent(android.provider.Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+            CwgDockTile("⊞ ВСЕ ПРИЛОЖЕНИЯ", theme.primary, Color.Black, Modifier.weight(1.15f)) {
+                onOpenMenu()
+            }
         }
     }
 }
+@Composable
+fun CwgDockTile(
+    label: String,
+    bgColor: Color,
+    textColor: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = modifier
+            .height(52.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(bgColor)
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(label, color = textColor, fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+    }
+}
 
 @Composable
-fun LaneAssistCarView(speed: Int, theme: CockpitTheme, modifier: Modifier = Modifier) {
-    val isMoving = speed > 2
-    val infiniteTransition = rememberInfiniteTransition(label = "lane")
-    val dashProgress by infiniteTransition.animateFloat(
+fun AudioEqualizerCanvas(isPlaying: Boolean, color: Color, modifier: Modifier = Modifier) {
+    val infiniteTransition = rememberInfiniteTransition(label = "eq")
+    val phase by infiniteTransition.animateFloat(
         initialValue = 0f,
-        targetValue = 1f,
+        targetValue = 6.28f,
         animationSpec = infiniteRepeatable(
-            animation = tween(
-                durationMillis = if (isMoving) (1200 / (speed / 20f).coerceAtLeast(1f)).toInt().coerceIn(150, 1000) else 1000,
-                easing = LinearEasing
-            ),
+            animation = tween(900, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
-        label = "dash"
+        label = "phase"
     )
 
     Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val cx = w / 2f
-
-        drawLine(
-            brush = Brush.verticalGradient(listOf(Color.Transparent, theme.accentBlue)),
-            start = Offset(cx - w * 0.14f, h * 0.22f),
-            end = Offset(cx - w * 0.42f, h * 0.92f),
-            strokeWidth = 3.dp.toPx()
-        )
-        drawLine(
-            brush = Brush.verticalGradient(listOf(Color.Transparent, theme.accentBlue)),
-            start = Offset(cx + w * 0.14f, h * 0.22f),
-            end = Offset(cx + w * 0.42f, h * 0.92f),
-            strokeWidth = 3.dp.toPx()
-        )
-
-        drawLine(
-            brush = Brush.verticalGradient(listOf(Color.Transparent, theme.laneGreen)),
-            start = Offset(cx - w * 0.09f, h * 0.35f),
-            end = Offset(cx - w * 0.28f, h * 0.92f),
-            strokeWidth = 2.5.dp.toPx()
-        )
-        drawLine(
-            brush = Brush.verticalGradient(listOf(Color.Transparent, theme.laneGreen)),
-            start = Offset(cx + w * 0.09f, h * 0.35f),
-            end = Offset(cx + w * 0.28f, h * 0.92f),
-            strokeWidth = 2.5.dp.toPx()
-        )
-        if (isMoving) {
-            val steps = 4
-            val roadSpan = h * 0.7f
-            val stepH = roadSpan / steps
-            val shift = dashProgress * stepH
-            for (i in 0 until steps) {
-                val y1 = h * 0.22f + i * stepH + shift
-                val y2 = (y1 + stepH * 0.35f).coerceAtMost(h * 0.92f)
-                if (y1 < h * 0.92f) {
-                    drawLine(
-                        color = theme.textMuted.copy(alpha = 0.35f),
-                        start = Offset(cx, y1),
-                        end = Offset(cx, y2),
-                        strokeWidth = 3.dp.toPx()
-                    )
-                }
+        val barCount = 14
+        val gap = 4.dp.toPx()
+        val barWidth = (size.width - gap * (barCount - 1)) / barCount
+        for (i in 0 until barCount) {
+            val factor = if (isPlaying) {
+                (0.25f + 0.75f * kotlin.math.abs(kotlin.math.sin(phase + i * 0.65f))).toFloat()
+            } else {
+                0.15f
             }
+            val barHeight = size.height * factor
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(i * (barWidth + gap), size.height - barHeight),
+                size = Size(barWidth, barHeight),
+                cornerRadius = CornerRadius(4f, 4f)
+            )
         }
-
-        drawLine(theme.laneGreen, Offset(cx - 24f, h * 0.14f), Offset(cx - 12f, h * 0.08f), 3f)
-        drawLine(theme.laneGreen, Offset(cx + 24f, h * 0.14f), Offset(cx + 12f, h * 0.08f), 3f)
-
-        val carW = w * 0.26f
-        val carH = h * 0.34f
-        val carTop = h * 0.44f
-
-        drawRoundRect(
-            color = Color.Black.copy(alpha = 0.65f),
-            topLeft = Offset(cx - carW * 0.54f, carTop + carH * 0.78f),
-            size = Size(carW * 1.08f, carH * 0.26f),
-            cornerRadius = CornerRadius(16f, 16f)
-        )
-
-        val bodyPath = Path().apply {
-            moveTo(cx - carW * 0.42f, carTop + carH * 0.35f)
-            lineTo(cx + carW * 0.42f, carTop + carH * 0.35f)
-            lineTo(cx + carW * 0.50f, carTop + carH * 0.85f)
-            lineTo(cx - carW * 0.50f, carTop + carH * 0.85f)
-            close()
-        }
-        drawPath(
-            path = bodyPath,
-            brush = Brush.verticalGradient(listOf(Color(0xFFF8FAFC), Color(0xFFCBD5E1)))
-        )
-
-        val cabinPath = Path().apply {
-            moveTo(cx - carW * 0.32f, carTop)
-            lineTo(cx + carW * 0.32f, carTop)
-            lineTo(cx + carW * 0.42f, carTop + carH * 0.36f)
-            lineTo(cx - carW * 0.42f, carTop + carH * 0.36f)
-            close()
-        }
-        drawPath(path = cabinPath, color = Color(0xFFE2E8F0))
-
-        val glassPath = Path().apply {
-            moveTo(cx - carW * 0.27f, carTop + carH * 0.06f)
-            lineTo(cx + carW * 0.27f, carTop + carH * 0.06f)
-            lineTo(cx + carW * 0.35f, carTop + carH * 0.33f)
-            lineTo(cx - carW * 0.35f, carTop + carH * 0.33f)
-            close()
-        }
-        drawPath(path = glassPath, color = Color(0xFF0F172A))
-
-        val tailAlpha = if (isMoving) 0.75f else 1.0f
-        drawRoundRect(
-            color = Color(0xFFEF4444).copy(alpha = tailAlpha),
-            topLeft = Offset(cx - carW * 0.46f, carTop + carH * 0.44f),
-            size = Size(carW * 0.26f, carH * 0.12f),
-            cornerRadius = CornerRadius(6f, 6f)
-        )
-        drawRoundRect(
-            color = Color(0xFFEF4444).copy(alpha = tailAlpha),
-            topLeft = Offset(cx + carW * 0.20f, carTop + carH * 0.44f),
-            size = Size(carW * 0.26f, carH * 0.12f),
-            cornerRadius = CornerRadius(6f, 6f)
-        )
     }
 }
 
 @Composable
-fun NavigationTurnArrow(color: Color, modifier: Modifier = Modifier) {
+fun ChevroletEmblemCanvas(modifier: Modifier = Modifier) {
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
-        val stroke = w * 0.18f
-
         val path = Path().apply {
-            moveTo(w * 0.30f, h * 0.88f)
-            lineTo(w * 0.30f, h * 0.42f)
-            quadraticTo(w * 0.30f, h * 0.28f, w * 0.45f, h * 0.28f)
-            lineTo(w * 0.72f, h * 0.28f)
-        }
-        drawPath(path = path, color = color, style = Stroke(width = stroke, cap = StrokeCap.Round))
-
-        val head = Path().apply {
-            moveTo(w * 0.65f, h * 0.12f)
-            lineTo(w * 0.90f, h * 0.28f)
-            lineTo(w * 0.65f, h * 0.44f)
+            moveTo(w * 0.12f, h * 0.34f)
+            lineTo(w * 0.36f, h * 0.34f)
+            lineTo(w * 0.36f, h * 0.16f)
+            lineTo(w * 0.64f, h * 0.16f)
+            lineTo(w * 0.64f, h * 0.34f)
+            lineTo(w * 0.96f, h * 0.34f)
+            lineTo(w * 0.88f, h * 0.66f)
+            lineTo(w * 0.64f, h * 0.66f)
+            lineTo(w * 0.64f, h * 0.84f)
+            lineTo(w * 0.36f, h * 0.84f)
+            lineTo(w * 0.36f, h * 0.66f)
+            lineTo(w * 0.04f, h * 0.66f)
             close()
         }
-        drawPath(path = head, color = color)
+        drawPath(path = path, color = Color(0xFFE5B80B))
+        drawPath(path = path, color = Color(0xFFE2E8F0), style = Stroke(width = 3.dp.toPx()))
+    }
+}
+
+@Composable
+fun DetailedGaugeCanvas(
+    progress: Float,
+    startAngle: Float,
+    sweepAngle: Float,
+    tickCount: Int,
+    activeColor: Color,
+    mutedColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val strokeW = 14.dp.toPx()
+        val arcPad = strokeW / 2f
+        val arcSize = Size(size.width - strokeW, size.height - strokeW)
+
+        drawArc(
+            color = mutedColor.copy(alpha = 0.22f),
+            startAngle = startAngle,
+            sweepAngle = sweepAngle,
+            useCenter = false,
+            topLeft = Offset(arcPad, arcPad),
+            size = arcSize,
+            style = Stroke(width = strokeW, cap = StrokeCap.Butt)
+        )
+
+        drawArc(
+            color = activeColor,
+            startAngle = startAngle,
+            sweepAngle = sweepAngle * progress,
+            useCenter = false,
+            topLeft = Offset(arcPad, arcPad),
+            size = arcSize,
+            style = Stroke(width = strokeW, cap = StrokeCap.Butt)
+        )
+
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        val outerR = (size.minDimension / 2f) - strokeW - 4.dp.toPx()
+
+        for (i in 0..tickCount) {
+            val fraction = i.toFloat() / tickCount
+            val angleDeg = startAngle + sweepAngle * fraction
+            val angleRad = Math.toRadians(angleDeg.toDouble())
+            val isMajor = i % 2 == 0
+            val tickLen = if (isMajor) 14.dp.toPx() else 7.dp.toPx()
+            val innerR = outerR - tickLen
+
+            val x1 = cx + innerR * kotlin.math.cos(angleRad).toFloat()
+            val y1 = cy + innerR * kotlin.math.sin(angleRad).toFloat()
+            val x2 = cx + outerR * kotlin.math.cos(angleRad).toFloat()
+            val y2 = cy + outerR * kotlin.math.sin(angleRad).toFloat()
+
+            drawLine(
+                color = if (fraction <= progress) activeColor else mutedColor.copy(alpha = 0.7f),
+                start = Offset(x1, y1),
+                end = Offset(x2, y2),
+                strokeWidth = if (isMajor) 2.5.dp.toPx() else 1.5.dp.toPx()
+            )
+        }
     }
 }
 
 data class AppModel(val label: String, val packageName: String, val icon: Drawable)
 
 @Composable
-fun AppsGridPage(theme: CockpitTheme) {
+fun DecoratedAppsMenu(theme: CockpitTheme, onBackToCockpit: () -> Unit) {
     val context = LocalContext.current
-    val apps = remember {
+    var searchQuery by remember { mutableStateOf("") }
+
+    val allApps = remember {
         val pm = context.packageManager
         val intent = Intent(Intent.ACTION_MAIN, null).addCategory(Intent.CATEGORY_LAUNCHER)
         pm.queryIntentActivities(intent, 0)
@@ -717,36 +752,98 @@ fun AppsGridPage(theme: CockpitTheme) {
             .sortedBy { it.label.lowercase() }
     }
 
-    LazyVerticalGrid(
-        columns = GridCells.Fixed(5),
-        contentPadding = PaddingValues(28.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    val filteredApps = remember(searchQuery, allApps) {
+        if (searchQuery.isBlank()) allApps
+        else allApps.filter { it.label.contains(searchQuery, ignoreCase = true) }
+    }
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Brush.verticalGradient(listOf(theme.bgTop, theme.bgBottom)))
+            .padding(20.dp)
+            .clip(RoundedCornerShape(30.dp))
+            .background(Color(0xFF070D14))
+            .border(
+                width = 2.5.dp,
+                brush = Brush.linearGradient(listOf(theme.primary, theme.secondary, theme.primary)),
+                shape = RoundedCornerShape(30.dp)
+            )
+            .padding(24.dp)
     ) {
-        items(apps) { app ->
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(16.dp))
-                    .clickable { launchApp(context, app.packageName) }
-                    .padding(8.dp)
+        Column(modifier = Modifier.fillMaxSize()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Image(
-                    bitmap = app.icon.toBitmap(96, 96).asImageBitmap(),
-                    contentDescription = app.label,
-                    modifier = Modifier.size(64.dp)
-                )
-                Spacer(modifier = Modifier.height(8.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(theme.primary)
+                        .clickable { onBackToCockpit() }
+                        .padding(horizontal = 22.dp, vertical = 12.dp)
+                ) {
+                    Text("⬅ НА ПРИБОРКУ", color = Color.Black, fontSize = 16.sp, fontWeight = FontWeight.Black)
+                }
+
                 Text(
-                    text = app.label,
+                    text = "CHEVROLET CRUZE • МЕНЮ",
                     color = theme.textMain,
-                    fontSize = 14.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    fontSize = 21.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 1.5.sp
                 )
+
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("Поиск программы...", color = theme.textMuted, fontSize = 15.sp) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = theme.primary,
+                        unfocusedBorderColor = theme.textMuted.copy(alpha = 0.5f),
+                        focusedTextColor = theme.textMain,
+                        unfocusedTextColor = theme.textMain
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.width(260.dp).height(56.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(20.dp))
+
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(5),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                items(filteredApps) { app ->
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(Color(0xFF0E1824))
+                            .border(1.5.dp, theme.primary.copy(alpha = 0.3f), RoundedCornerShape(20.dp))
+                            .clickable { launchApp(context, app.packageName) }
+                            .padding(14.dp)
+                    ) {
+                        Image(
+                            bitmap = app.icon.toBitmap(128, 128).asImageBitmap(),
+                            contentDescription = app.label,
+                            modifier = Modifier.size(72.dp)
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                                            text = app.label,
+                            color = theme.textMain,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
             }
         }
     }
