@@ -159,7 +159,7 @@ class MainActivity : ComponentActivity() {
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         
-@Composableval controller = WindowInsetsControllerCompat(window, window.decorView)
+val controller = WindowInsetsControllerCompat(window, window.decorView)
         controller.hide(WindowInsetsCompat.Type.systemBars())
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
 
@@ -244,6 +244,7 @@ fun WideCockpitApp(speed: Int, tripKm: Float, mediaController: CarMediaControlle
         }
     }
 }
+@Composable
 fun WideCockpitScreen(
     speed: Int,
     tripKm: Float,
